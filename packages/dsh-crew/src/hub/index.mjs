@@ -294,6 +294,12 @@ function isLoopbackRequest(req) {
   const host = (req.headers.host ?? '').split(':')[0].toLowerCase();
   return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || isIpv4Loopback(host);
 }
+// DSH authenticates the owner of this isolated runtime before dispatch.
+export function canReadHubJobs(req, peer) {
+  return req.method === 'GET' && req.url?.split('?', 1)[0] === `${ROUTE_BASE}/jobs`
+    && peer?.principal?.kind === 'owner' && !peer.signal?.aborted;
+}
+
 function sendJson(res, status, value, headers = {}) {
   const body = JSON.stringify(value);
   res.writeHead(status, {
@@ -450,9 +456,10 @@ export async function apply(ctx) {
     }));
 
     disposers.push(webServer.register({
-      kind: 'prefix', path: `${ROUTE_BASE}/jobs`,
-      handler: async (req, res) => {
-        if (!isLoopbackRequest(req)) return sendJson(res, 403, { ok: false, error: 'loopback only' });
+      kind: 'prefix', path: `${ROUTE_BASE}/jobs`, auth: 'required',
+      handler: async (req, res, peer) => {
+        const local = isLoopbackRequest(req);
+        if (!local && !canReadHubJobs(req, peer)) return sendJson(res, 403, { ok: false, error: 'loopback only' });
         try {
           const url = new URL(req.url, 'http://localhost');
           const parts = url.pathname.slice(`${ROUTE_BASE}/jobs`.length).split('/').filter(Boolean);
@@ -460,6 +467,7 @@ export async function apply(ctx) {
             // Machine-wide view: this hub's live jobs plus fresh shards from
             // other writers (standalone MCP sessions, other hub instances).
             const own = [...hub.jobs.values()].map((j) => ({ ...hub.view(j), origin: hub.shard.writer }));
+            if (!local) return sendJson(res, 200, { ok: true, jobs: own, readOnly: true });
             const foreign = readMergedStatus({ excludeWriter: hub.shard.writer });
             return sendJson(res, 200, { ok: true, jobs: [...own, ...foreign] });
           }

@@ -1,6 +1,6 @@
 // Browser half of dsh-crew: integrations (install/update/restore),
 // global worker configuration, and the live jobs table.
-// Talks only to the plugin's own loopback routes.
+// Resolve routes relative to the DSH mount, including the Family workspace.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
@@ -15,7 +15,7 @@ import { reconcileGhosts, displayJobs, groupJobs, workspaceKey, basenameOf, abbr
 
 export const inject = ['slots', 'locale'];
 
-const API = '/_dsh/dsh-crew';
+const API = './_dsh/dsh-crew';
 
 // ---------------------------------------------------------------------------
 // Collapsible-state helpers. Integrations / global config are one-time setup
@@ -469,6 +469,7 @@ function WorkersPanel({ ctx }: { ctx: any }) {
   // Batch probe of pid-carrying ghost tombstones, throttled per ghost id
   // (dueProcProbes) so the 3s refresh loop never turns into a probe storm.
   useEffect(() => {
+    if (!status) return;
     const run = () => {
       const targets = dueProcProbes(ghosts, procProbeAt.current, Date.now());
       for (const t of targets) procProbeAt.current[t.id] = Date.now();
@@ -477,7 +478,7 @@ function WorkersPanel({ ctx }: { ctx: any }) {
     run();
     const timer = setInterval(run, 5000);
     return () => clearInterval(timer);
-  }, [ghosts, probeOne]);
+  }, [ghosts, probeOne, status]);
 
   const killGhostProc = useCallback(async (id: string) => {
     const g = ghosts[id];
@@ -511,8 +512,11 @@ function WorkersPanel({ ctx }: { ctx: any }) {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [j, s, c, pr] = await Promise.all([get('/jobs'), get('/install/status'), get('/config'), get('/presets')]);
-      if (j.ok) mergeJobs(j.jobs ?? []);
+      const j = await get('/jobs');
+      if (!j.ok) return;
+      mergeJobs(j.jobs ?? []);
+      if (j.readOnly) return;
+      const [s, c, pr] = await Promise.all([get('/install/status'), get('/config'), get('/presets')]);
       if (s.ok) setStatus(s.status);
       if (c.ok) setConfig((prev: any) => prev ?? c.config);
       if (pr.ok) setPresetRoster({ defaultId: pr.defaultId, presets: pr.presets ?? [] });
@@ -771,6 +775,7 @@ function WorkersPanel({ ctx }: { ctx: any }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13, lineHeight: 1.55 }}>
       <div style={{ fontSize: 19, fontWeight: 600, marginBottom: -2 }}>{copy.title}</div>
+      {status && (<>
       <div style={{ opacity: 0.75 }}>{copy.intro}</div>
 
       {sectionHeader(copy.integrations, integrationsCollapsed, toggleIntegrations)}
@@ -982,6 +987,7 @@ function WorkersPanel({ ctx }: { ctx: any }) {
       <div style={{ fontSize: 11.5, opacity: 0.55, marginTop: 2 }}>{copy.globalHint}</div>
       </>)}
 
+      </>)}
       {notice !== '' && <div style={{ fontSize: 12, opacity: 0.8, whiteSpace: 'pre-wrap' }}>{notice}</div>}
 
       <div style={S.section}>{copy.jobs}</div>
