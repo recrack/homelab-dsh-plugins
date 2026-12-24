@@ -30,10 +30,10 @@ export function json(res, status, body) {
  * Rejects with `code: "invalid-input"` for oversized, stalled or malformed bodies.
  *
  * @param {import("node:http").IncomingMessage} req
- * @param {{limit?: number, timeoutMs?: number}} [options]
+ * @param {{limit?: number, timeoutMs?: number, keepSocketOnLimit?: boolean, allowBom?: boolean, onBytes?: (chunk: Buffer) => void}} [options]
  * @returns {Promise<unknown>} parsed JSON ({} for an empty body)
  */
-export function readBody(req, { limit = DEFAULT_BODY_LIMIT, timeoutMs = DEFAULT_BODY_TIMEOUT_MS } = {}) {
+export function readBody(req, { limit = DEFAULT_BODY_LIMIT, timeoutMs = DEFAULT_BODY_TIMEOUT_MS, keepSocketOnLimit = false, allowBom = false, onBytes } = {}) {
   return new Promise((resolve, reject) => {
     let size = 0;
     let settled = false;
@@ -47,6 +47,7 @@ export function readBody(req, { limit = DEFAULT_BODY_LIMIT, timeoutMs = DEFAULT_
         clearTimeout(timer);
         timer = null;
       }
+      chunks.length = 0;
       fn(value);
     };
     const fail = (error) => settle(reject)(error);
@@ -72,23 +73,30 @@ export function readBody(req, { limit = DEFAULT_BODY_LIMIT, timeoutMs = DEFAULT_
 
     req.on("data", (chunk) => {
       if (settled) return;
-      size += chunk.length;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
       if (size > limit) {
         fail(tooLarge());
-        destroy();
+        // File uploads need the socket alive long enough to return a useful 413.
+        // The settled data listener discards the remainder without retaining it.
+        if (!keepSocketOnLimit) destroy();
         return;
       }
-      chunks.push(chunk);
+      onBytes?.(buf);
+      chunks.push(buf);
     });
     req.on("end", () => {
       if (settled) return;
       try {
-        succeed(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {});
+        const text = chunks.length ? Buffer.concat(chunks, size).toString("utf8") : "";
+        succeed(chunks.length ? JSON.parse(allowBom && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) : {});
       } catch {
         fail(invalidJson());
       }
     });
     req.on("error", (error) => fail(Object.assign(error || new Error("request-error"), { code: "invalid-input" })));
+    req.once("close", () => fail(badRequest("request-closed")));
+    if (req.destroyed) fail(badRequest("request-closed"));
   });
 }
 
@@ -111,16 +119,17 @@ export function conflict(message) {
 export function classifyError(error) {
   const code = error?.code || "internal";
   if (code === "invalid-input") return 400;
+  if (code === "backup-too-large") return 413;
   if (code === "not-found") return 404;
-  if (code === "busy" || code === "revision-conflict") return 409;
-  if (code === "stopped" || code === "storage-unavailable") return 503;
+  if (code === "busy" || code === "revision-conflict" || code === "storage-conflict" || code === "route-changed") return 409;
+  if (code === "stopped" || code === "storage-busy" || code === "storage-unavailable" || code === "cache-unavailable" || code === "session-read-busy" || code === "session-read-unavailable") return 503;
   return 500;
 }
 
 /** Clip a string to `max` code units (non-strings become ""). */
 export function clipText(value, max) {
-  const text = typeof value === "string" ? value : "";
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  if (typeof value !== "string" || !Number.isFinite(max) || max <= 0) return "";
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
 /** True when every array item is a string (empty array included). */
