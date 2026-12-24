@@ -16,16 +16,33 @@ import { t } from "./i18n.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { normalizeRelations } from "./task-relations.mjs";
+import { currentAcceptanceReceipt } from "./acceptance.mjs";
+import { budgetStorageError, createAiBudgetLedger } from "./ai-budget-ledger.mjs";
+import { nativeOwnershipConflict } from "./native-session-ownership.mjs";
+import { normalizeRelations, validateRelationGraph } from "./task-relations.mjs";
+import { clipText } from "./http.mjs";
 import { normalizeProjects, normalizeTaskPlanning, NOTES_LIMIT, PROJECT_NAME_LIMIT } from "./projects.mjs";
 
+import { normalizeRefs, normalizeConnections, normalizeSourceScanIssues, normalizeExternalExclusions, sourceKey, REF_LIMIT, SOURCE_IGNORE_LIMIT, validSourceId, localFileRecord, FILE_LIMIT } from "./source-records.mjs";
+
+import { normalizeSessionExclusions } from "./session-exclusions.mjs";
+
 export const STORE_VERSION = 2;
+export const WORKSPACE_EXCLUSION_LIMIT = 100;
+export const IDEA_LIMIT = 200;
+export const IDEA_TEXT_LIMIT = 1000;
+// A successful maximum-size delete fits alongside 50 older single-card entries.
+export const TASK_BATCH_LIMIT = 200;
+export const RECOVERY_LIMIT = TASK_BATCH_LIMIT + 50;
 
 /** v2 storage caps (contract §E). */
 export const EVIDENCE_LIMIT = 8;
 export const KEYFACT_LIMIT = 6;
 export const SUBTASK_LIMIT = 12;
 export const MANUAL_SUBTASK_LIMIT = 100;
+export const MAX_SESSIONS_PER_TASK = 12;
+// An explicit checkbox change controls this item's completion, not its source or siblings.
+export const isUserSubtask = item => item?.source === "manual" || item?.doneByUser === true;
 export const ARTIFACT_LIMIT = 24;
 export const HISTORY_LIMIT = 20;
 export const EVIDENCE_QUOTE_LIMIT = 160;
@@ -126,15 +143,15 @@ export function normalizeAiRoutePair(settings) {
 export const DEFAULT_SETTINGS = {
   autoScan: false,
   scanIntervalSeconds: 120,
-  aiEnabled: true,
+  aiEnabled: false,
   /**
    * @deprecated v0.5 — the model is resolved from the DSH native LLM service
    * (`settings.aiProvider/aiModel` or the DSH default). Kept only so old states
    * and third-party clients keep loading; it is normalized but never used for
-   * analysis. Slated for removal in v0.6.
+   * analysis.
    */
   model: "deepseek-flash",
-  initialDays: 30,
+  initialDays: 7,
   maxTasksPerSession: 3,
   excludeWorkspaces: [],
   lastScanAt: null,
@@ -166,6 +183,7 @@ export function emptyUsage() {
     date: todayKey(),
     calls: 0,
     budgetUsed: 0,
+    attempts: 0,
     tokens: 0,
     lastScan: { calls: 0, tokens: 0, durationMs: 0, digestBytesAvg: 0 },
   };
@@ -173,21 +191,20 @@ export function emptyUsage() {
 
 /** Roll the daily counters over at the user's local midnight. */
 export function rolloverUsage(usage, now = Date.now()) {
-  const base = usage && typeof usage === "object" ? usage : emptyUsage();
   const date = todayKey(now);
-  if (base.date !== date) {
-    return {
-      date,
-      calls: 0,
-      budgetUsed: 0,
-      tokens: 0,
-      lastScan: { calls: 0, tokens: 0, durationMs: 0, digestBytesAvg: 0 },
-    };
-  }
+  const base = usage?.date === date ? usage : {};
+  const calls = Math.max(0, Number(base.calls) || 0);
+  // An older board (including a placeholder zero) has no independently
+  // established dispatch counter. Seed that floor from successes once. After
+  // migration, a success settled today may have reserved its unit yesterday.
+  const dispatchCounter = base.budgetBasis === "dispatch" &&
+    Number.isSafeInteger(base.budgetUsed) && base.budgetUsed >= 0;
   return {
     date,
-    calls: Math.max(0, Number(base.calls) || 0),
-    budgetUsed: Math.max(0, Number(base.calls) || 0, Number(base.budgetUsed) || 0),
+    budgetBasis: "dispatch",
+    calls,
+    budgetUsed: dispatchCounter ? base.budgetUsed : Math.max(calls, Number(base.budgetUsed) || 0),
+    attempts: Math.max(calls, Number(base.attempts) || 0),
     tokens: Math.max(0, Number(base.tokens) || 0),
     lastScan: {
       calls: Math.max(0, Number(base.lastScan?.calls) || 0),
@@ -204,15 +221,26 @@ export function emptyScanState() {
     phase: null,
     mode: null,
     first: false,
+    manual: false,
+    trigger: null,
+    retryOf: null,
+    resultKind: null,
+    workspaceId: null,
+    workspaceTitle: null,
     startedAt: null,
     finishedAt: null,
     processed: 0,
     total: 0,
     historicalSkipped: 0,
     conversationSkipped: 0,
+    sessionReadFailures: 0,
+    applyFailures: 0,
     applyTotal: 0,
     applyProcessed: 0,
+    cancelling: false,
     cancelled: false,
+    discoveryIncomplete: false,
+    externalSourceIssues: [],
     newTasks: 0,
     updatedTasks: 0,
     aiCalls: 0,
@@ -221,12 +249,27 @@ export function emptyScanState() {
     aiDue: 0,
     aiBudget: 0,
     aiBudgetUsed: 0,
+    aiDailyUsed: 0,
+    aiDailyLimit: 0,
     aiAttempts: 0,
     aiPending: 0,
-    aiDeferredReason: null, // null | "budget" | "time" | "daily"
+    aiFailures: 0,
+    aiFallbackReason: null,
+    aiDeferredReason: null, // null | "budget" | "time" | "daily" | "settings"
     message: t("等待首次扫描"),
     error: null,
   };
+}
+
+function normalizeScanState(raw) {
+  const workspaceId = typeof raw.workspaceId === "string" && raw.workspaceId.length <= 220 ? raw.workspaceId : null;
+  return { ...emptyScanState(), ...raw, manual: raw.manual === true, workspaceId,
+    trigger: raw.trigger === (raw.manual === true ? "manual" : "automatic") ? raw.trigger : null,
+    aiFailures: Number.isSafeInteger(raw.aiFailures) && raw.aiFailures >= 0 ? raw.aiFailures : 0,
+    aiFallbackReason: ["llm-unavailable", "no-default-model", "provider-unavailable", "credential", "sign-in", "quota"]
+      .includes(raw.aiFallbackReason) ? raw.aiFallbackReason : null,
+    externalSourceIssues: normalizeSourceScanIssues(raw.externalSourceIssues),
+    workspaceTitle: workspaceId && typeof raw.workspaceTitle === "string" ? raw.workspaceTitle.slice(0, 220) : null };
 }
 
 export function createEmptyState() {
@@ -234,7 +277,10 @@ export function createEmptyState() {
     version: STORE_VERSION,
     savedAt: new Date().toISOString(),
     tasks: [],
+    ideas: [],
     projects: [],
+    localSources: [],
+    externalImportExclusions: [], // deleted/unlinked external sessions remain available for explicit manual linking
     settings: { ...DEFAULT_SETTINGS },
     usage: emptyUsage(),
     ignoredSessions: [],
@@ -249,6 +295,7 @@ export function createEmptyState() {
     workspaces: [],
     activity: [],
     scan: emptyScanState(),
+    scanHistory: [],
   };
 }
 
@@ -264,9 +311,9 @@ export function stableTaskId(seed, index = 0) {
 
 let manualCounter = 0;
 export function newManualTaskId(title) {
-  manualCounter = (manualCounter + 1) % 1000;
-  const digest = crypto.createHash("sha1").update(`manual:${Date.now()}:${manualCounter}:${title}`).digest("hex");
-  return `t_${digest.slice(0, 8)}`;
+  manualCounter = (manualCounter + 1) % 1000000;
+  const digest = crypto.createHash("sha1").update(`manual:${Date.now()}:${manualCounter}:${crypto.randomUUID()}:${title}`).digest("hex");
+  return `t_${digest.slice(0, 16)}`;
 }
 
 export function shortId(prefix, seed) {
@@ -279,11 +326,6 @@ export function pushHistory(task, entry, limit = HISTORY_LIMIT) {
   task.history = Array.isArray(task.history) ? task.history : [];
   task.history.push({ at: new Date().toISOString(), by: "ai", ...entry });
   if (task.history.length > limit) task.history = task.history.slice(-limit);
-}
-
-function clipText(value, max) {
-  const text = typeof value === "string" ? value : String(value ?? "");
-  return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
 }
 
 /** Positive integer sequence number, or null when absent/invalid (never 0). */
@@ -312,7 +354,7 @@ export function normalizeTaskReview(value) {
 
 /** Bounded ledger of the last turn-end seq already considered per session. */
 export function normalizeReviewSeen(value) {
-  const result = {};
+  const result = Object.create(null);
   if (!isRecord(value)) return result;
   // Keep the newest entries: the service deletes the oldest ones first.
   const entries = Object.entries(value);
@@ -326,7 +368,7 @@ export function normalizeReviewSeen(value) {
 
 /** Bounded map of sessions whose provisional review was dismissed, to a timestamp. */
 export function normalizeReviewDeferred(value) {
-  const result = {};
+  const result = Object.create(null);
   if (!isRecord(value)) return result;
   const entries = Object.entries(value);
   for (const [id, flag] of entries.slice(Math.max(0, entries.length - REVIEW_SEEN_LIMIT))) {
@@ -376,19 +418,50 @@ export function normalizeMilestoneRecord(item) {
   return record;
 }
 
+// A shared checklist label has one visible item plus at most one lightweight
+// record for each other linked session. Never retain arbitrary backup fields.
+export function boundedTodoAttribution(item) {
+  if (item.source !== "todo" || isUserSubtask(item)) return {};
+  const raw = item.otherTodoSources;
+  if (!raw && !item.todoSourcesIncomplete) return {};
+  const refs = [];
+  let incomplete = item.todoSourcesIncomplete === true || (raw != null &&
+    (!Array.isArray(raw) || raw.length >= MAX_SESSIONS_PER_TASK));
+  for (const ref of (Array.isArray(raw) ? raw.slice(0, MAX_SESSIONS_PER_TASK - 1) : [])) {
+    if (!ref || typeof ref.id !== "string" || !ref.id || ref.id.length > 200 ||
+        (ref.sessionId != null && (typeof ref.sessionId !== "string" || !ref.sessionId || ref.sessionId.length > 200))) {
+      incomplete = true; continue;
+    }
+    refs.push({ id: ref.id, seq: positiveSeqOrNull(ref.seq), done: ref.done === true,
+      ...(ref.sessionId ? { sessionId: ref.sessionId } : {}) });
+  }
+  return { ...(refs.length ? { otherTodoSources: refs } : {}), ...(incomplete ? { todoSourcesIncomplete: true } : {}) };
+}
+
 /** Keep task payloads bounded before persisting/serving them (v2 caps). */
 export function truncateTask(task, projectIds) {
   if (!task) return task;
   normalizeTaskPlanning(task, projectIds);
+  if (!["manual","local-tool","rules","llm"].includes(task.creationSource)) delete task.creationSource;
+  if (task.creationSource !== "local-tool" || task.creationTrigger !== "manual") delete task.creationTrigger;
+  if (typeof task.createIntent !== "string" || !/^[0-9a-f]{64}$/.test(task.createIntent)) delete task.createIntent;
+  if (task.localFiles) task.localFiles = Array.isArray(task.localFiles) ? task.localFiles.map(localFileRecord).filter(Boolean).slice(0, FILE_LIMIT) : [];
+  if (task.externalRefs) task.externalRefs = normalizeRefs(task.externalRefs).slice(0, REF_LIMIT);
+  const firstRef = task.externalRefs?.[0];
+  if (task.creationSource !== "local-tool" || firstRef?.titleFallback !== true || task.sourceTitleKey !== sourceKey(firstRef)) {
+    delete task.sourceTitleKey;
+  }
   if (Array.isArray(task.evidence)) {
-    task.evidence = task.evidence
-      .filter((item) => item && typeof item === "object")
-      .slice(0, EVIDENCE_LIMIT)
-      .map((item) => ({
-        ...item,
-        text: clipText(item.text, EVIDENCE_TEXT_LIMIT),
-        quote: clipText(item.quote, EVIDENCE_QUOTE_LIMIT),
-      }));
+    const valid = task.evidence.filter((item) => item && typeof item === "object");
+    const head = Math.min(2, Math.max(0, EVIDENCE_LIMIT - 2));
+    const bounded = valid.length <= EVIDENCE_LIMIT
+      ? valid
+      : [...valid.slice(0, head), ...valid.slice(-(EVIDENCE_LIMIT - head))];
+    task.evidence = bounded.map((item) => ({
+      ...item,
+      text: clipText(item.text, EVIDENCE_TEXT_LIMIT),
+      quote: clipText(item.quote, EVIDENCE_QUOTE_LIMIT),
+    }));
   } else {
     task.evidence = [];
   }
@@ -403,10 +476,14 @@ export function truncateTask(task, projectIds) {
   if (Array.isArray(task.subtasks)) {
     const items = task.subtasks.filter((item) => item && typeof item === "object");
     task.subtasks = [
-      ...items.filter((item) => item.source === "manual").slice(0, MANUAL_SUBTASK_LIMIT),
-      ...items.filter((item) => item.source !== "manual").slice(0, SUBTASK_LIMIT),
+      ...items.filter(isUserSubtask).slice(0, MANUAL_SUBTASK_LIMIT),
+      ...items.filter((item) => !isUserSubtask(item)).slice(0, SUBTASK_LIMIT),
     ]
-      .map((item) => ({ ...item, text: clipText(item.text, SUBTASK_TEXT_LIMIT) }));
+      .map((item) => {
+        const { otherTodoSources, todoSourcesIncomplete, ...row } = item;
+        return { ...row, text: clipText(item.text, SUBTASK_TEXT_LIMIT),
+          ...(otherTodoSources != null || todoSourcesIncomplete ? boundedTodoAttribution(item) : {}) };
+      });
   } else {
     task.subtasks = [];
   }
@@ -418,7 +495,16 @@ export function truncateTask(task, projectIds) {
   } else {
     task.artifacts = [];
   }
-  task.history = Array.isArray(task.history) ? task.history.filter(isRecord).slice(-HISTORY_LIMIT) : [];
+  // Migrate a real legacy acceptance before its limited history rolls off.
+  // Ordinary status edits, revisions to criteria and reopenings invalidate it.
+  const accepted = currentAcceptanceReceipt(task);
+  if (accepted?.at) task.acceptedAt = accepted.at;
+  else delete task.acceptedAt;
+  task.history = Array.isArray(task.history) ? task.history.filter(isRecord).slice(-HISTORY_LIMIT).map(entry => {
+    if (!Object.hasOwn(entry,"engine") || (entry.by === "ai" && ["rules","llm"].includes(entry.engine))) return entry;
+    const {engine, ...rest} = entry;
+    return rest;
+  }) : [];
   if (!Array.isArray(task.lockedFields)) task.lockedFields = [];
   if (Array.isArray(task.tags)) {
     task.tags = task.tags
@@ -463,7 +549,8 @@ export function truncateTask(task, projectIds) {
     const text = typeof task.goal === "string" ? task.goal : "";
     task.goal = { text: clipText(text, GOAL_TEXT_LIMIT), status: text ? "active" : "none", source: "task" };
   }
-  if (!isRecord(task.sessionContext)) task.sessionContext = null;
+  if (!isRecord(task.sessionContext) || (task.primarySessionId && task.sessionContext.sessionId &&
+      task.primarySessionId !== task.sessionContext.sessionId)) task.sessionContext = null;
   task.review = normalizeTaskReview(task.review);
   if (task.maintenanceRetained === true) task.maintenanceRetained = true;
   else delete task.maintenanceRetained;
@@ -531,6 +618,48 @@ function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Recovery and portable backups must agree on which task snapshots can be read. */
+export function canRecoverTask(task) {
+  return isRecord(task) && typeof task.id === "string" && Boolean(task.id) &&
+    typeof task.title === "string" && Boolean(task.title.trim());
+}
+
+const batchIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+function recoveryBatchId(entry) {
+  return entry?.kind === "delete" && typeof entry.batchId === "string" && batchIdPattern.test(entry.batchId)
+    ? entry.batchId : null;
+}
+
+// Batch members are appended together in one transaction. Keep a chronological
+// suffix but never cut through such a group. Legacy entries and merges age out
+// individually. A partial manual restore leaves the remaining members together.
+function retainRecovery(entries) {
+  let start = entries.length - RECOVERY_LIMIT;
+  if (start <= 0) return entries;
+  const previous = recoveryBatchId(entries[start - 1]);
+  if (previous) while (start < entries.length && recoveryBatchId(entries[start]) === previous) start++;
+  return entries.slice(start);
+}
+
+function normalizeIdeas(value) {
+  const ideas = [];
+  const ids = new Set();
+  if (!Array.isArray(value)) return ideas;
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.id !== "string" || !item.id || item.id.length > 200 || ids.has(item.id) ||
+        typeof item.text !== "string" || !item.text.trim() || item.text.length > IDEA_TEXT_LIMIT ||
+        typeof item.pinned !== "boolean" || typeof item.done !== "boolean" ||
+        typeof item.createdAt !== "string" || !Number.isFinite(Date.parse(item.createdAt)) ||
+        typeof item.updatedAt !== "string" || !Number.isFinite(Date.parse(item.updatedAt))) continue;
+    const { id, text, pinned, done, createdAt, updatedAt } = item;
+    ids.add(id);
+    ideas.push({ id, text: text.trim(), pinned, done, createdAt, updatedAt,
+      ...(typeof item.createIntent === "string" && /^[0-9a-f]{64}$/.test(item.createIntent) ? { createIntent: item.createIntent } : {}) });
+    if (ideas.length >= IDEA_LIMIT) break;
+  }
+  return ideas;
+}
+
 /** Task records from untrusted JSON; non-objects are dropped, not crashed on. */
 function taskList(value) {
   return (Array.isArray(value) ? value : []).filter(isRecord);
@@ -551,12 +680,12 @@ function migrateStateV1V2(raw) {
       lastScanAt: raw.settings.lastScanAt || null,
     });
   }
-  if (Array.isArray(raw.ignoredSessions)) state.ignoredSessions = stringList(raw.ignoredSessions);
-  if (Array.isArray(raw.suppressedSessions)) state.suppressedSessions = stringList(raw.suppressedSessions);
+  if (Array.isArray(raw.ignoredSessions)) state.ignoredSessions = normalizeSessionExclusions(raw.ignoredSessions);
+  if (Array.isArray(raw.suppressedSessions)) state.suppressedSessions = normalizeSessionExclusions(raw.suppressedSessions);
   if (Array.isArray(raw.deletedLog)) state.deletedLog = raw.deletedLog.filter(isRecord);
   if (Array.isArray(raw.workspaces)) state.workspaces = raw.workspaces.filter(isRecord);
   if (Array.isArray(raw.activity)) state.activity = raw.activity.filter(isRecord);
-  if (isRecord(raw.scan)) state.scan = { ...emptyScanState(), ...raw.scan };
+  if (isRecord(raw.scan)) state.scan = normalizeScanState(raw.scan);
   state.usage = rolloverUsage(raw.usage);
   return state;
 }
@@ -565,24 +694,26 @@ function migrateStateV1V2(raw) {
 export function normalizeSettingsPatch(patch) {
   const result = {};
   if (!patch || typeof patch !== "object") return result;
+  const hasNumber = (value) => (typeof value === "number" || (typeof value === "string" && value.trim())) &&
+    Number.isFinite(Number(value));
   if (typeof patch.autoScan === "boolean") result.autoScan = patch.autoScan;
-  if (Number.isFinite(Number(patch.scanIntervalSeconds))) {
+  if (hasNumber(patch.scanIntervalSeconds)) {
     result.scanIntervalSeconds = Math.min(3600, Math.max(30, Math.round(Number(patch.scanIntervalSeconds))));
   }
   if (typeof patch.aiEnabled === "boolean") result.aiEnabled = patch.aiEnabled;
   if (typeof patch.model === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(patch.model.trim())) {
     result.model = patch.model.trim();
   }
-  if (Number.isFinite(Number(patch.initialDays))) {
+  if (hasNumber(patch.initialDays)) {
     result.initialDays = Math.min(365, Math.max(1, Math.round(Number(patch.initialDays))));
   }
-  if (Number.isFinite(Number(patch.maxTasksPerSession))) {
+  if (hasNumber(patch.maxTasksPerSession)) {
     result.maxTasksPerSession = Math.min(10, Math.max(1, Math.round(Number(patch.maxTasksPerSession))));
   }
   if (Array.isArray(patch.excludeWorkspaces)) {
-    result.excludeWorkspaces = [...new Set(patch.excludeWorkspaces.filter((id) => typeof id === "string"))].slice(0, 100);
+    result.excludeWorkspaces = [...new Set(patch.excludeWorkspaces.filter((id) => typeof id === "string"))].slice(0, WORKSPACE_EXCLUSION_LIMIT);
   }
-  if (Number.isFinite(Number(patch.maxAiCallsPerScan))) {
+  if (hasNumber(patch.maxAiCallsPerScan)) {
     result.maxAiCallsPerScan = Math.min(
       AI_CALLS_PER_SCAN_MAX,
       Math.max(AI_CALLS_PER_SCAN_MIN, Math.round(Number(patch.maxAiCallsPerScan))),
@@ -599,7 +730,7 @@ export function normalizeSettingsPatch(patch) {
   if (patch.aiBudgetMode === "auto" || patch.aiBudgetMode === "fixed") {
     result.aiBudgetMode = patch.aiBudgetMode;
   }
-  if (Number.isFinite(Number(patch.dailyAiCallLimit))) {
+  if (hasNumber(patch.dailyAiCallLimit)) {
     result.dailyAiCallLimit = Math.min(500, Math.max(10, Math.round(Number(patch.dailyAiCallLimit))));
   }
   return result;
@@ -611,20 +742,84 @@ export function createStore({ dshHome, logger } = {}) {
   const backupsDir = path.join(dir, "backups");
   const stateFile = path.join(dir, "state.json");
   const cacheFile = path.join(dir, "sessions-cache.json");
+  const budgetFile = path.join(dir, "ai-budget.json");
+  const budgetLedger = createAiBudgetLedger({ file: budgetFile, write: record => writeJson(budgetFile, record, true) });
   const log = logger || console;
-
-  function ensureDirs() {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.mkdirSync(backupsDir, { recursive: true });
+  let stateWriteBlocked = false;
+  let cacheWriteBlocked = false;
+  let stateConflict = false, cacheConflict = false;
+  const stamps = new Map();
+  const lockFile = path.join(dir, "write-lock.sqlite");
+  // Every supported DSH runtime includes node:sqlite. The empty DB supplies an
+  // OS-released mutex, not a data store. No PID file to steal or clear after a crash.
+  function writeLease(work) {
+    ensureDirs();
+    try { fs.closeSync(fs.openSync(lockFile, "wx", 0o600)); }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
+    if (!fs.lstatSync(lockFile).isFile()) throw new Error("invalid-board-write-lock");
+    const Sqlite = process.getBuiltinModule("node:sqlite")?.DatabaseSync;
+    if (typeof Sqlite !== "function") throw new Error("board-write-lock-unavailable");
+    const lock = new Sqlite(lockFile);
+    try {
+      try { lock.exec("PRAGMA busy_timeout=40; BEGIN IMMEDIATE"); }
+      catch (error) {
+        if (error.errcode === 5 || error.errcode === 6) throw Object.assign(new Error("board-writer-busy"), { code: "storage-busy" });
+        throw error;
+      }
+      return work();
+    } finally { lock.close(); } // ends even an interrupted/throwing transaction
+  }
+  // Cooperating hosts replace files atomically. Ignore ctime: moving an
+  // obstructed file aside and restoring that same inode changes only its ctime.
+  function stamp(file) {
+    try {
+      const s = fs.statSync(file, { bigint: true });
+      if (!s.isFile()) throw Object.assign(new Error("storage-path-unavailable"), { code: "storage-unavailable" });
+      return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}`;
+    } catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  }
+  for (const file of [stateFile, cacheFile]) {
+    // Direct initialization helpers may save before load; pin their starting version too.
+    try { stamps.set(file, stamp(file)); } catch { /* a later load can establish a readable baseline */ }
+  }
+  function conflict(file) {
+    if (file === stateFile) { stateConflict = true; stateWriteBlocked = true; }
+    else { cacheConflict = true; cacheWriteBlocked = true; }
+    return Object.assign(new Error("another-host-changed-storage"), { code: "storage-conflict" });
+  }
+  function assertCurrent(file) {
+    if (!stamps.has(file)) throw Object.assign(new Error("storage-baseline-unavailable"), { code: "storage-unavailable" });
+    const current = stamp(file), previous = stamps.get(file);
+    // A missing formerly-present target may also be a temporary obstruction.
+    // Never recreate it from memory; retry only once the verified file is back.
+    if (previous !== null && current === null) throw Object.assign(new Error("storage-path-unavailable"), { code: "storage-unavailable" });
+    if (previous !== current) throw conflict(file);
+  }
+  function guardedBackup(file, backup) {
+    try { return writeLease(() => {
+      assertCurrent(file);
+      const done = backup();
+      if (done) stamps.set(file, stamp(file));
+      return done;
+    }); } catch { return false; }
   }
 
-  function backupCorrupt(file, error, label = "corrupt") {
+
+  function ensureDirs() {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(backupsDir, { recursive: true, mode: 0o700 });
+  }
+
+  function backupCorrupt(file, label = "corrupt") {
     try {
       ensureDirs();
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const target = path.join(backupsDir, `${path.basename(file)}.${stamp}.${label}`);
       fs.renameSync(file, target);
-      log.warn?.(`[super-kanban] store file moved to ${target}: ${String(error?.message || error)}`);
+      // JSON parser errors can quote the damaged document. Log only the
+      // recovery location, and keep logger failures out of backup decisions.
+      try { log.warn?.(`[super-kanban] store file moved to backups/${path.basename(target)}`); }
+      catch { /* optional host logger */ }
       const backups = fs
         .readdirSync(backupsDir)
         .filter((name) => /\.(corrupt|v1|migrate-failed)$/.test(name))
@@ -636,8 +831,11 @@ export function createStore({ dshHome, logger } = {}) {
           /* ignore */
         }
       }
-    } catch (backupError) {
-      log.warn?.(`[super-kanban] could not back up ${file}: ${String(backupError?.message || backupError)}`);
+      return true;
+    } catch {
+      try { log.warn?.(`[super-kanban] could not back up ${path.basename(file)}`); }
+      catch { /* optional host logger */ }
+      return false;
     }
   }
 
@@ -645,33 +843,50 @@ export function createStore({ dshHome, logger } = {}) {
     try {
       ensureDirs();
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      fs.copyFileSync(file, path.join(backupsDir, `${path.basename(file)}.${stamp}.${label}`));
+      const target = path.join(backupsDir, `${path.basename(file)}.${stamp}.${label}`);
+      fs.copyFileSync(file, target);
+      fs.chmodSync(target, 0o600);
       return true;
     } catch {
       return false;
     }
   }
 
-  function readJson(file, fallback, { allowBackup = true } = {}) {
+  function readJson(file, fallback) {
+    let text;
     try {
-      const text = fs.readFileSync(file, "utf8");
+      // A stamp taken only AFTER readFile can label old bytes with a newer
+      // writer's version. Bracket the read; detect races, never accept that pairing.
+      stamps.set(file, stamp(file));
+      text = fs.readFileSync(file, "utf8");
+      assertCurrent(file);
+    } catch (error) {
+      if (error?.code === "ENOENT" && stamps.get(file) === null) return { data: fallback, error: null };
+      return { data: fallback, error, blocked: true };
+    }
+    try {
       const data = JSON.parse(text);
-      if (!data || typeof data !== "object") throw new Error("not-an-object");
+      if (!isRecord(data)) throw new Error("not-an-object");
       return { data, error: null };
     } catch (error) {
-      if (error?.code === "ENOENT") return { data: fallback, error: null, missing: true };
-      if (allowBackup) backupCorrupt(file, error);
-      return { data: fallback, error };
+      return { data: fallback, error, blocked: !guardedBackup(file, () => backupCorrupt(file)) };
     }
   }
 
+  let writeSeq = 0;
   /** Atomic write: JSON.stringify → tmp file → rename over the target. */
-  function writeJson(file, data) {
+  function writeJson(file, data, durable = false, json = JSON.stringify(data)) {
     ensureDirs();
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeSeq = (writeSeq + 1) % 1000000;
+    const tmp = `${file}.${process.pid}.${Date.now()}.${writeSeq}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
+      fs.writeFileSync(tmp, json, { encoding: "utf8", mode: 0o600, flush: durable });
       fs.renameSync(tmp, file);
+      if (durable && process.platform !== "win32") {
+        // Persist the directory entry too before a model call or board replacement.
+        const fd = fs.openSync(path.dirname(file), "r");
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      }
     } catch (error) {
       try {
         fs.unlinkSync(tmp);
@@ -682,13 +897,47 @@ export function createStore({ dshHome, logger } = {}) {
     }
   }
 
+  function writeChecked(file, data, restorePoint) {
+    const json = JSON.stringify(data); // large serialization must not hold the cross-process lock
+    const before = restorePoint && JSON.stringify({ state: restorePoint.state });
+    const fingerprint = before && crypto.createHash("sha256").update(before).digest("hex").slice(0, 32)
+      .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+    return writeLease(() => {
+      assertCurrent(stateFile);
+      let pointId;
+      if (before) {
+        // Pin the preimage under the very same cross-host lease as the
+        // destructive replacement. A stale writer must not touch history.
+        try {
+          if (!["reset", "restore"].includes(restorePoint.reason)) throw new Error("unknown-restore-point");
+          const suffix = "-" + restorePoint.reason + "-" + fingerprint + ".json";
+          pointId = listRestorePoints().find(point => point.id.endsWith(suffix))?.id ?? ("point-" + Date.now() + suffix);
+          writeJson(path.join(backupsDir, pointId), null, true, before);
+        } catch (cause) {
+          throw Object.assign(new Error("restore-point-unavailable", { cause }), { code: "restore-point-unavailable" });
+        }
+      }
+      if (file !== stateFile) assertCurrent(file);
+      writeJson(file, data, false, json);
+      stamps.set(file, stamp(file));
+      if (pointId) pruneRestorePoints(pointId); // failures keep all previous recovery points
+    });
+  }
+
   function load() {
+    stateConflict = cacheConflict = false;
     const diagnostics = [];
     const stateRead = readJson(stateFile, null);
-    if (stateRead.error) diagnostics.push({ kind: "state", message: String(stateRead.error.message || stateRead.error) });
+    stateWriteBlocked = stateRead.blocked === true;
     const cacheRead = readJson(cacheFile, null);
-    if (cacheRead.error) diagnostics.push({ kind: "cache", message: String(cacheRead.error.message || cacheRead.error) });
+    // Filesystem errors can include local paths and JSON errors can quote
+    // user content. Report the recovery outcome without retaining either.
+    for (const [kind, result] of [["state", stateRead], ["cache", cacheRead]]) {
+      if (result.error) diagnostics.push({ kind, message: result.blocked
+        ? t("无法安全读取或备份文件，已暂停写入。") : t("损坏文件已备份，已载入默认值。") });
+    }
 
+    let repairedState = Boolean(stateRead.error && !stateRead.blocked);
     let state = createEmptyState();
     if (stateRead.data) {
       const version = Number(stateRead.data.version) || 1;
@@ -696,31 +945,45 @@ export function createStore({ dshHome, logger } = {}) {
         if (version >= STORE_VERSION) {
           state = createEmptyState();
           copyFields(state, stateRead.data);
+          if (version > STORE_VERSION) stateWriteBlocked = true;
         } else {
           // Keep a pristine copy of the v1 document before rewriting it.
-          copyToBackup(stateFile, "v1");
+          if (!guardedBackup(stateFile, () => copyToBackup(stateFile, "v1"))) stateWriteBlocked = true;
           state = migrateStateV1V2(stateRead.data);
           diagnostics.push({ kind: "migrate", message: t("state v{0} → v{1}（任务 {2} 个）", [version, STORE_VERSION, state.tasks.length]) });
         }
-      } catch (error) {
-        // Migration must never brick the board: back up and rebuild.
-        backupCorrupt(stateFile, error, "migrate-failed");
+      } catch {
+        // Only a successful backup allows replacement of an older board.
+        stateWriteBlocked = version > STORE_VERSION || !guardedBackup(stateFile, () => backupCorrupt(stateFile, "migrate-failed"));
         state = createEmptyState();
-        diagnostics.push({ kind: "migrate", message: t("迁移失败，已备份并重建：{0}", [String(error?.message || error)]) });
+        repairedState ||= !stateWriteBlocked;
+        diagnostics.push({ kind: "migrate", message: stateWriteBlocked
+          ? t("无法安全迁移看板，已暂停写入。") : t("迁移失败，原文件已备份，已载入默认值。") });
       }
       // A scan that was "running" when the process died can never finish.
+      repairedState ||= version < STORE_VERSION;
       if (state.scan && state.scan.state === "running") {
+        repairedState = true;
         state.scan.state = "idle";
         state.scan.phase = null;
+        state.scan.cancelling = false;
         state.scan.finishedAt = new Date().toISOString();
         state.scan.message = t("上次扫描未完成（进程重启）");
       }
     }
     state.usage = rolloverUsage(state.usage);
+    try { state.usage = budgetLedger.reconcile(state.usage); } catch {
+      diagnostics.push({ kind: "ai-budget", message: t("无法保存或读取 AI 额度记录，本次未调用模型。请检查本地存储后重试。") });
+    }
     for (const task of state.tasks) truncateTask(task);
 
     const cache = createEmptyCache();
-    if (cacheRead.data) {
+    const cacheVersion = Number(cacheRead.data?.version) || 1;
+    // A derived cache may have a newer independent schema even when the
+    // board itself is fully writable. Never consume or downgrade that file.
+    cacheWriteBlocked = cacheRead.blocked === true || cacheVersion > STORE_VERSION;
+    if (cacheVersion > STORE_VERSION) diagnostics.push({ kind: "cache", message: `sessions-cache v${cacheVersion} > v${STORE_VERSION}; cache preserved` });
+    if (cacheRead.data && !cacheWriteBlocked) {
       if (isRecord(cacheRead.data.sessions)) {
         for (const [id, entry] of Object.entries(cacheRead.data.sessions)) {
           // Only entries the scanner can actually consume: a corrupt cache must
@@ -729,7 +992,6 @@ export function createStore({ dshHome, logger } = {}) {
         }
       }
       if (typeof cacheRead.data.updatedAt === "string") cache.updatedAt = cacheRead.data.updatedAt;
-      const cacheVersion = Number(cacheRead.data.version) || 1;
       if (cacheVersion < STORE_VERSION) {
         // v2 gate markers did not exist in v1: clear them so the first v2 scan
         // re-judges each session once (necessary to populate v2 fields).
@@ -741,19 +1003,29 @@ export function createStore({ dshHome, logger } = {}) {
           delete meta.aiUserCount;
           delete meta.aiTurnEndKind;
           delete meta.aiDigestBytes;
+          delete meta.aiIgnored;
           delete meta.llmError;
         }
         diagnostics.push({ kind: "migrate", message: t("sessions-cache v{0} → v{1}（AI 门控标记已重置，首扫将重新研判）", [cacheVersion, STORE_VERSION]) });
       }
     }
-    return { state, cache, diagnostics };
+    return { state, cache, diagnostics, repairedState,
+      repairedCache: Boolean((cacheRead.error || (cacheRead.data && cacheVersion < STORE_VERSION)) && !cacheWriteBlocked),
+      get stateWriteBlocked() { return stateWriteBlocked; }, get cacheWriteBlocked() { return cacheWriteBlocked; },
+      get sharedStateChanged() { return stateConflict; }, get sharedCacheChanged() { return cacheConflict; },
+    };
   }
 
   function copyFields(target, raw, projects = normalizeProjects(raw.projects)) {
     // Hand-edited/partially corrupted JSON must never crash the board later:
     // keep only records with the shape the rest of the service assumes.
     target.tasks = taskList(raw.tasks);
+    target.ideas = normalizeIdeas(raw.ideas);
     target.projects = projects;
+    const projectIds = new Set(target.projects.map((project) => project.id));
+    target.externalImportExclusions = normalizeExternalExclusions(raw.externalImportExclusions);
+    target.localSources = normalizeConnections(raw.localSources)
+      .filter((c) => !c.scope.startsWith("project:") || projectIds.has(c.scope.slice(8)));
     if (isRecord(raw.settings)) {
       target.settings = normalizeAiRoutePair({
         ...DEFAULT_SETTINGS,
@@ -761,49 +1033,83 @@ export function createStore({ dshHome, logger } = {}) {
         lastScanAt: raw.settings.lastScanAt || null,
       });
     }
-    if (Array.isArray(raw.ignoredSessions)) target.ignoredSessions = stringList(raw.ignoredSessions);
-    if (Array.isArray(raw.suppressedSessions)) target.suppressedSessions = stringList(raw.suppressedSessions);
+    if (Array.isArray(raw.ignoredSessions)) target.ignoredSessions = normalizeSessionExclusions(raw.ignoredSessions);
+    if (Array.isArray(raw.suppressedSessions)) target.suppressedSessions = normalizeSessionExclusions(raw.suppressedSessions);
     if (isRecord(raw.reviewSeen)) target.reviewSeen = normalizeReviewSeen(raw.reviewSeen);
     if (isRecord(raw.reviewDeferred)) target.reviewDeferred = normalizeReviewDeferred(raw.reviewDeferred);
     if (Array.isArray(raw.deletedLog)) target.deletedLog = raw.deletedLog.filter(isRecord);
     if (Array.isArray(raw.workspaces)) target.workspaces = raw.workspaces.filter(isRecord);
     if (Array.isArray(raw.activity)) target.activity = raw.activity.filter(isRecord);
-    if (isRecord(raw.scan)) target.scan = { ...emptyScanState(), ...raw.scan };
+    if (isRecord(raw.scan)) target.scan = normalizeScanState(raw.scan);
+    if (Array.isArray(raw.scanHistory)) target.scanHistory = raw.scanHistory.filter((entry) => isRecord(entry) &&
+      isRecord(entry.scan) && typeof entry.scan.startedAt === "string").slice(0, 10).map((entry) => ({
+      scan: normalizeScanState(entry.scan), createdIds: stringList(entry.createdIds), updatedIds: stringList(entry.updatedIds),
+      failures: Array.isArray(entry.failures) ? entry.failures.filter((item) => isRecord(item) && typeof item.id === "string") : [],
+    }));
     if (typeof raw.savedAt === "string" && Number.isFinite(Date.parse(raw.savedAt))) target.savedAt = raw.savedAt;
     target.usage = rolloverUsage(raw.usage);
-    const projectIds = new Set(target.projects.map((project) => project.id));
     for (const task of target.tasks) truncateTask(task, projectIds);
     if (Array.isArray(raw.recovery)) {
-      target.recovery = raw.recovery.filter((entry) => isRecord(entry) && recoverableTask(entry.task) &&
-        (entry.kind !== "merge" || (recoverableTask(entry.beforeTarget) && typeof entry.targetUpdatedAt === "string"))).slice(-50);
+      target.recovery = retainRecovery(raw.recovery.filter((entry) => isRecord(entry) && canRecoverTask(entry.task) &&
+        (entry.kind !== "merge" || (canRecoverTask(entry.beforeTarget) && typeof entry.targetUpdatedAt === "string"))));
       for (const entry of target.recovery) {
+        if (Object.hasOwn(entry, "batchId") && !recoveryBatchId(entry)) delete entry.batchId;
         truncateTask(entry.task, projectIds);
+        // Missing or malformed provenance on older/portable recovery entries
+        // never grants permission to share a source. Preserve only exact peers.
+        if (entry.splitSiblings !== undefined) {
+          entry.splitSiblings = entry.kind === "delete" && Array.isArray(entry.splitSiblings)
+            ? entry.splitSiblings.filter((peer) => isRecord(peer) && typeof peer.id === "string" &&
+                peer.id.length > 0 && peer.id.length <= 200 && peer.id !== entry.task.id &&
+                typeof peer.createdAt === "string" && Number.isFinite(Date.parse(peer.createdAt)))
+                .slice(0, RECOVERY_LIMIT).map(({ id, createdAt }) => ({ id, createdAt }))
+            : [];
+        }
         if (entry.kind === "merge") truncateTask(entry.beforeTarget, projectIds);
       }
     }
   }
 
-  function recoverableTask(task) {
-    return isRecord(task) && typeof task.id === "string" && task.id && typeof task.title === "string" && task.title.trim();
-  }
-
-  function saveState(state) {
+  function saveState(state, { dirtyTasks, dirtyTaskIds, restorePoint } = {}) {
+    if (stateConflict) throw conflict(stateFile);
+    if (stateWriteBlocked) throw Object.assign(new Error("state-file-unavailable"), { code: "storage-unavailable" });
+    const lastSavedAt = state.savedAt;
     state.version = STORE_VERSION;
     state.savedAt = new Date(Math.max(Date.now(), (Date.parse(state.savedAt) || 0) + 1)).toISOString();
     state.usage = rolloverUsage(state.usage);
-    for (const task of state.tasks) truncateTask(task);
-    // Tombstones and ignored lists stay bounded.
+    if (dirtyTasks !== undefined) {
+      // These are the detached draft records themselves (safe even for a
+      // malformed legacy board with duplicate IDs). The disk snapshot stays complete.
+      for (const task of dirtyTasks) truncateTask(task);
+    } else if (dirtyTaskIds === undefined) {
+      for (const task of state.tasks) truncateTask(task);
+    } else if (dirtyTaskIds.size > 0) {
+      for (const task of state.tasks) if (dirtyTaskIds.has(task.id)) truncateTask(task);
+    }
+    // Limit recovery history, never the owner’s durable native session exclusions.
     if (state.deletedLog.length > 50) state.deletedLog = state.deletedLog.slice(-50);
-    state.recovery = (state.recovery || []).slice(-50);
-    if (state.ignoredSessions.length > 500) state.ignoredSessions = state.ignoredSessions.slice(-500);
-    if (state.suppressedSessions.length > 500) state.suppressedSessions = state.suppressedSessions.slice(-500);
-    writeJson(stateFile, state);
+    state.recovery = retainRecovery(state.recovery || []);
+    try { writeChecked(stateFile, state, restorePoint); } catch (error) { state.savedAt = lastSavedAt; throw error; }
+  }
+
+  function reserveAiBudget(usage, limit, now = Date.now()) {
+    if (stateWriteBlocked) throw budgetStorageError();
+    try {
+      return writeLease(() => {
+        assertCurrent(stateFile); // do not spend against another host's edited routing/limits
+        return budgetLedger.reserve(rolloverUsage(usage, now), limit);
+      });
+    } catch (error) { throw budgetStorageError(error); }
   }
 
   function saveCache(cache) {
+    if (stateConflict) throw conflict(stateFile);
+    if (cacheConflict) throw conflict(cacheFile);
+    if (cacheWriteBlocked) throw Object.assign(new Error("cache-file-unavailable"), { code: "cache-unavailable" });
+    const lastUpdatedAt = cache.updatedAt;
     cache.version = STORE_VERSION;
     cache.updatedAt = new Date().toISOString();
-    writeJson(cacheFile, cache);
+    try { writeChecked(cacheFile, cache); } catch (error) { cache.updatedAt = lastUpdatedAt; throw error; }
   }
 
   function readBackup(raw) {
@@ -811,41 +1117,111 @@ export function createStore({ dshHome, logger } = {}) {
       throw new TypeError(t("请选择当前看板导出的备份文件"));
     }
     const projects = normalizeProjects(raw.projects);
+    if (Object.hasOwn(raw, "ideas") && (!Array.isArray(raw.ideas) || normalizeIdeas(raw.ideas).length !== raw.ideas.length)) {
+      throw new TypeError(t("备份中有无效或重复的灵感便签"));
+    }
     if (Object.hasOwn(raw, "projects") && (!Array.isArray(raw.projects) || projects.length !== raw.projects.length ||
         projects.some((project, index) => project.workspaceId !== (raw.projects[index].workspaceId || null)))) {
       throw new TypeError(t("备份中有无效项目、重复项目或重复的工作区绑定"));
     }
     const projectIds = new Set(projects.map((project) => project.id));
+    if (raw.localSources !== undefined && (!Array.isArray(raw.localSources) ||
+        normalizeConnections(raw.localSources).length !== raw.localSources.length ||
+        raw.localSources.some((c) => c.scope.startsWith("project:") && !projectIds.has(c.scope.slice(8)))))
+      throw new TypeError(t("备份中有无效或重复的本地工具连接"));
+    // Normal load tolerates legacy shapes. A confirmed replacement must not
+    // silently drop opt-outs just to fit the current format.
+    if (Array.isArray(raw.settings.excludeWorkspaces) &&
+        new Set(raw.settings.excludeWorkspaces.filter(id => typeof id === "string")).size > WORKSPACE_EXCLUSION_LIMIT) {
+      throw new TypeError(t("最多可排除 100 个工作区"));
+    }
+    if (raw.localSources?.some(c => Array.isArray(c.ignored) &&
+        new Set(c.ignored.filter(validSourceId)).size > SOURCE_IGNORE_LIMIT)) {
+      throw new TypeError(t("每个来源最多可忽略 500 个会话。请先核对忽略名单。"));
+    }
     const ids = new Set();
+    const linkedRefs = new Set();
     for (const task of raw.tasks) {
-      if (!recoverableTask(task) || ids.has(task.id)) {
+      if (!canRecoverTask(task) || ids.has(task.id)) {
         throw new TypeError(t("备份中有无效或重复的任务"));
       }
       if (task.projectId != null && task.projectId !== "" && !projectIds.has(task.projectId)) {
         throw new TypeError(t("备份中的任务关联了缺失的项目"));
       }
+      if (task.localFiles !== undefined && (!Array.isArray(task.localFiles) || task.localFiles.length > FILE_LIMIT ||
+          !task.localFiles.every(localFileRecord) || new Set(task.localFiles.map((f) => f.id)).size !== task.localFiles.length))
+        throw new TypeError(t("文件凭据无效或重复"));
+      if (task.externalRefs !== undefined) {
+        const refs = normalizeRefs(task.externalRefs);
+        if (!Array.isArray(task.externalRefs) || refs.length > REF_LIMIT || refs.length !== task.externalRefs.length ||
+            refs.some((ref) => linkedRefs.has(sourceKey(ref)))) throw new TypeError(t("备份中有无效或重复的本地会话"));
+        for (const ref of refs) linkedRefs.add(sourceKey(ref));
+      }
       ids.add(task.id);
     }
+    if (nativeOwnershipConflict(raw.tasks)) {
+      throw new TypeError(t("备份中同一 DSH 会话被多张任务卡显式或辅助关联。请在原看板核对并解除重复关联，再重新导出。"));
+    }
+    const relationCheck = validateRelationGraph(raw.tasks);
+    if (!relationCheck.ok) throw new TypeError(relationCheck.error);
     const restored = createEmptyState();
     copyFields(restored, raw, projects);
     restored.scan = emptyScanState();
     return restored;
   }
 
-  function saveRestorePoint(state) {
-    writeJson(path.join(backupsDir, "before-restore.json"), { state });
+  function listRestorePoints() {
+    try {
+      return fs.readdirSync(backupsDir, { withFileTypes: true }).flatMap((entry) => {
+        if (!entry.isFile()) return [];
+        if (entry.name === "before-restore.json") return [{ id: entry.name, at: null, reason: "restore" }];
+        const match = /^point-(\d{13})-(reset|restore)-[a-f\d-]{36}\.json$/.exec(entry.name);
+        return match ? [{ id: entry.name, at: Number(match[1]), reason: match[2] }] : [];
+      }).sort((a, b) => b.at - a.at || b.id.localeCompare(a.id));
+    } catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  function readRestorePoint(id) {
+    if (!listRestorePoints().some((point) => point.id === id)) throw new TypeError(t("找不到该恢复点"));
+    return JSON.parse(fs.readFileSync(path.join(backupsDir, id), "utf8")).state;
+  }
+
+  function pruneRestorePoints(id) {
+    let pruneFailed = false;
+    try {
+      for (const point of listRestorePoints().filter((entry) => entry.id !== id && entry.at).slice(BACKUP_KEEP - 1)) {
+        try {
+          fs.unlinkSync(path.join(backupsDir, point.id));
+        } catch {
+          pruneFailed = true;
+        }
+      }
+    } catch {
+      pruneFailed = true;
+    }
+    if (pruneFailed) {
+      try { log.warn?.("[super-kanban] could not prune old board restore points"); }
+      catch { /* a completed write cannot be rolled back */ }
+    }
   }
 
   return {
     dir,
     stateFile,
     cacheFile,
+    budgetFile,
     backupsDir,
+    reserveAiBudget,
     load,
+    assertStateCurrent: () => assertCurrent(stateFile),
     saveState,
     saveCache,
     readBackup,
-    saveRestorePoint,
+    listRestorePoints,
+    readRestorePoint,
     ensureDirs,
     backupCorrupt,
   };

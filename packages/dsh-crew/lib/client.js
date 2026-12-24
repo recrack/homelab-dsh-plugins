@@ -341,7 +341,7 @@ function dueProcProbes(ghosts, probedAt, now) {
 //#endregion
 //#region src/client/index.tsx
 const inject = ["slots", "locale"];
-const API = "/_dsh/dsh-crew";
+const API = "./_dsh/dsh-crew";
 const COLLAPSE_PREFIX = "dsh-crew.settings.collapse.";
 const WS_COLLAPSE_PREFIX = "dsh-crew.jobs.collapse.";
 const collapseSessionMemory = {};
@@ -1068,6 +1068,7 @@ function WorkersPanel({ ctx }) {
 		}));
 	}, [withLang]);
 	(0, react.useEffect)(() => {
+		if (!status) return;
 		const run = () => {
 			const targets = dueProcProbes(ghosts, procProbeAt.current, Date.now());
 			for (const t of targets) procProbeAt.current[t.id] = Date.now();
@@ -1076,7 +1077,11 @@ function WorkersPanel({ ctx }) {
 		run();
 		const timer = setInterval(run, 5e3);
 		return () => clearInterval(timer);
-	}, [ghosts, probeOne]);
+	}, [
+		ghosts,
+		probeOne,
+		status
+	]);
 	const killGhostProc = (0, react.useCallback)(async (id) => {
 		const g = ghosts[id];
 		const p = g?.job ? ghostPidOf(g.job) : null;
@@ -1133,13 +1138,15 @@ function WorkersPanel({ ctx }) {
 	]);
 	const refreshAll = (0, react.useCallback)(async () => {
 		try {
-			const [j, s, c, pr] = await Promise.all([
-				get("/jobs"),
+			const j = await get("/jobs");
+			if (!j.ok) return;
+			mergeJobs(j.jobs ?? []);
+			if (j.readOnly) return;
+			const [s, c, pr] = await Promise.all([
 				get("/install/status"),
 				get("/config"),
 				get("/presets")
 			]);
-			if (j.ok) mergeJobs(j.jobs ?? []);
 			if (s.ok) setStatus(s.status);
 			if (c.ok) setConfig((prev) => prev ?? c.config);
 			if (pr.ok) setPresetRoster({
@@ -1728,463 +1735,554 @@ function WorkersPanel({ ctx }) {
 				},
 				children: copy.title
 			}),
-			/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
-				style: { opacity: .75 },
-				children: copy.intro
-			}),
-			sectionHeader(copy.integrations, integrationsCollapsed, toggleIntegrations),
-			!integrationsCollapsed && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
-				style: {
-					display: "flex",
-					flexDirection: "column",
-					gap: 8
-				},
-				children: [
-					integrationRow("Claude Code", !!status?.claude?.installed, status?.claude?.installed ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-						style: S.chip(!!status?.claude?.hud),
-						children: copy.hud
-					}) : null, "claude", "claude-uninstall", copy.tips.claude),
-					integrationRow("Codex", !!status?.codex?.installed, null, "codex", "codex-uninstall", copy.tips.codex),
-					integrationRow("Antigravity", !!status?.agy?.installed, null, "agy", "agy-uninstall", copy.tips.agy),
-					integrationRow("Grok", !!status?.grok?.installed, null, "grok", "grok-uninstall", copy.tips.grok)
-				]
-			}),
-			sectionHeader(copy.globalConfig, globalConfigCollapsed, toggleGlobalConfig),
-			!globalConfigCollapsed && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [config && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
+			status && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
 				/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
-					style: S.group,
-					children: copy.groupDispatch
+					style: { opacity: .75 },
+					children: copy.intro
 				}),
-				block(copy.cardDispatch, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.tier
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.default_tier,
-							onChange: (v) => field("default_tier", v),
-							options: [{ value: "flash" }, { value: "pro" }]
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.effort
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.default_effort,
-							onChange: (v) => field("default_effort", v),
-							options: [
-								{ value: "off" },
-								{ value: "high" },
-								{ value: "max" }
-							]
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.tierPolicy
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.tier_policy,
-							onChange: (v) => field("tier_policy", v),
-							options: [
-								"auto",
-								"flash-only",
-								"pro-only"
-							].map((p) => ({
-								value: p,
-								label: copy.tierPolicyDesc[p]
-							}))
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: {
-							...S.field,
-							flexDirection: "row",
-							alignItems: "center",
-							gap: 6,
-							paddingBottom: 5
-						},
-						title: copy.escalateHint,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-							type: "checkbox",
-							checked: !!config.escalate_on_failure,
-							onChange: (e) => field("escalate_on_failure", e.target.checked)
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: { fontSize: 12 },
-							children: copy.escalate
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.presetFlash
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.preset_flash ?? "default",
-							onChange: (v) => field("preset_flash", v),
-							options: presetOptions
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.presetPro
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.preset_pro ?? "default",
-							onChange: (v) => field("preset_pro", v),
-							options: presetOptions
-						})]
-					})
-				] })),
-				/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
-					style: S.group,
-					children: copy.groupRuntime
+				sectionHeader(copy.integrations, integrationsCollapsed, toggleIntegrations),
+				!integrationsCollapsed && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+					style: {
+						display: "flex",
+						flexDirection: "column",
+						gap: 8
+					},
+					children: [
+						integrationRow("Claude Code", !!status?.claude?.installed, status?.claude?.installed ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+							style: S.chip(!!status?.claude?.hud),
+							children: copy.hud
+						}) : null, "claude", "claude-uninstall", copy.tips.claude),
+						integrationRow("Codex", !!status?.codex?.installed, null, "codex", "codex-uninstall", copy.tips.codex),
+						integrationRow("Antigravity", !!status?.agy?.installed, null, "agy", "agy-uninstall", copy.tips.agy),
+						integrationRow("Grok", !!status?.grok?.installed, null, "grok", "grok-uninstall", copy.tips.grok)
+					]
 				}),
-				block(copy.cardRuntime, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.mode
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.mode,
-							onChange: (v) => field("mode", v),
-							options: [
-								"auto",
-								"hub",
-								"standalone"
-							].map((m) => ({
-								value: m,
-								label: copy.modeDesc[m]
-							}))
-						})]
+				sectionHeader(copy.globalConfig, globalConfigCollapsed, toggleGlobalConfig),
+				!globalConfigCollapsed && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [config && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						style: S.group,
+						children: copy.groupDispatch
 					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.timeout
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-							style: {
-								...S.input,
-								width: "100%",
-								boxSizing: "border-box"
-							},
-							type: "number",
-							min: 60,
-							max: 7200,
-							value: config.default_timeout_seconds,
-							onChange: (e) => fieldLocal("default_timeout_seconds", Number(e.target.value)),
-							onBlur: () => applyPatch({ default_timeout_seconds: config.default_timeout_seconds })
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.hubUrl
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-							style: {
-								...S.input,
-								width: "100%",
-								boxSizing: "border-box"
-							},
-							value: config.hub_url,
-							onChange: (e) => fieldLocal("hub_url", e.target.value),
-							onBlur: () => applyPatch({ hub_url: config.hub_url }),
-							onKeyDown: (e) => {
-								if (e.key === "Enter") e.currentTarget.blur();
-							}
-						})]
-					})
-				] })),
-				/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
-					style: S.group,
-					children: copy.groupMultimodal
-				}),
-				block(copy.cardMM, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.visionProvider
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.vision_provider,
-							onChange: (p) => {
-								const custom = customProviders.find((c) => c.id === p);
-								const m = custom ? custom.models?.[0] ?? "default" : (VISION_MODELS[p] ?? ["default"])[0];
-								setModelAdd(null);
-								setConfig((c) => ({
-									...c,
-									vision_provider: p,
-									vision_model: m
-								}));
-								applyPatch({
-									vision_provider: p,
-									vision_model: m
-								});
-								if ((p === "grok" || p === "agy") && !dynModels[p]) get(`/vision-models?provider=${p}`).then((r) => {
-									if (r.ok) setDynModels((d) => ({
-										...d,
-										[p]: r.models
-									}));
-								}).catch(() => {});
-							},
-							options: visionProviderOptions
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.visionModel
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
-							style: {
-								display: "flex",
-								gap: 6,
-								alignItems: "center"
-							},
-							children: [
-								modelAdd === null ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-									value: config.vision_model,
-									onChange: (v) => field("vision_model", v),
-									options: visionModelOptions
-								}) : /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-									autoFocus: true,
-									style: {
-										...S.input,
-										width: "100%",
-										boxSizing: "border-box",
-										...S.mono
-									},
-									value: modelAdd,
-									placeholder: copy.modelPlaceholder,
-									onChange: (e) => setModelAdd(e.target.value),
-									onBlur: commitModelAdd,
-									onKeyDown: (e) => {
-										if (e.key === "Enter") e.currentTarget.blur();
-										if (e.key === "Escape") setModelAdd(null);
-									}
-								}),
-								modelAdd === null && (config.vision_provider === "grok" || config.vision_provider === "agy") && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-									type: "button",
-									title: copy.refreshModels,
-									disabled: busy,
-									style: {
-										...S.btn,
-										padding: "3px 8px",
-										flexShrink: 0
-									},
-									onClick: () => {
-										const p = config.vision_provider;
-										setBusy(true);
-										get(`/vision-models?provider=${p}&refresh=1`).then((r) => {
-											if (r.ok) setDynModels((d) => ({
-												...d,
-												[p]: r.models
-											}));
-										}).catch(() => {}).finally(() => setBusy(false));
-									},
-									children: "↻"
-								}),
-								modelAdd === null && config.vision_provider !== "off" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-									type: "button",
-									title: copy.addModelTip,
-									style: {
-										...S.btn,
-										padding: "3px 8px",
-										flexShrink: 0
-									},
-									onClick: () => setModelAdd(""),
-									children: "＋"
-								}),
-								modelAdd === null && (extraModels[config.vision_provider] ?? []).includes(config.vision_model) && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-									type: "button",
-									title: copy.removeModelTip,
-									style: {
-										...S.btn,
-										padding: "3px 8px",
-										flexShrink: 0
-									},
-									onClick: removeCurrentModel,
-									children: "−"
-								})
-							]
-						})]
-					}),
-					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-						style: S.field,
-						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-							style: S.fieldLabel,
-							children: copy.imagegenProvider
-						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-							value: config.imagegen_provider,
-							onChange: (v) => field("imagegen_provider", v),
-							options: imagegenProviderOptions
-						})]
-					})
-				] })),
-				block(copy.cardCustomProv, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
-					customProviders.length === 0 && provForm === null && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
-						style: {
-							fontSize: 12,
-							opacity: .5
-						},
-						children: copy.noCustomProviders
-					}),
-					customProviders.map((p) => /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
-						style: {
-							display: "flex",
-							alignItems: "center",
-							gap: 8,
-							fontSize: 12.5
-						},
-						children: [
-							/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-								style: { fontWeight: 500 },
-								children: p.name || p.id
-							}),
-							/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-								style: {
-									...S.chip(false),
-									opacity: .7
-								},
-								children: provType(p) === "api" ? "API" : "CLI"
-							}),
-							canSee(p) && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-								style: S.chip(true),
-								children: copy.capVision
-							}),
-							canDraw(p) && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-								style: S.chip(true),
-								children: copy.capImagegen
-							}),
-							provType(p) === "api" && !!p.api_key && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
-								style: {
-									fontSize: 11.5,
-									opacity: .5
-								},
-								children: ["key ", copy.keySet]
-							}),
-							/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { style: { flex: 1 } }),
-							/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-								style: {
-									...S.btn,
-									padding: "2px 8px"
-								},
-								title: copy.testTip,
-								disabled: !!testResult?.busy,
-								onClick: () => runProviderTest(`row:${p.id}`, p),
-								children: testResult?.key === `row:${p.id}` && testResult.busy ? copy.testing : copy.testProvider
-							}),
-							/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-								style: {
-									...S.btn,
-									padding: "2px 8px"
-								},
-								onClick: () => setProvForm({
-									originalId: p.id,
-									name: p.name ?? p.id,
-									type: provType(p),
-									models: (p.models ?? []).join(", "),
-									base_url: p.base_url ?? "",
-									api_key: p.api_key ?? "",
-									imagegen_model: p.imagegen_model ?? "",
-									vision_command: p.vision_command ?? "",
-									imagegen_command: p.imagegen_command ?? ""
-								}),
-								children: copy.edit
-							}),
-							/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-								style: {
-									...S.btn,
-									padding: "2px 8px",
-									opacity: .75
-								},
-								onClick: () => {
-									if (confirm(copy.confirmDeleteProvider(p.name || p.id))) deleteProvider(p.id);
-								},
-								children: copy.del
-							})
-						]
-					}, p.id)),
-					customProviders.some((p) => testResult?.key === `row:${p.id}`) && testReport(testResult.key),
-					provForm === null ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-						style: S.btn,
-						onClick: () => setProvForm({
-							name: "",
-							type: "api",
-							models: "",
-							base_url: "",
-							api_key: "",
-							imagegen_model: "",
-							vision_command: "",
-							imagegen_command: ""
+					block(copy.cardDispatch, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.tier
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.default_tier,
+								onChange: (v) => field("default_tier", v),
+								options: [{ value: "flash" }, { value: "pro" }]
+							})]
 						}),
-						children: copy.addProvider
-					}) }) : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
-						style: {
-							borderTop: "1px solid rgba(128,128,128,0.16)",
-							paddingTop: 10,
-							display: "flex",
-							flexDirection: "column",
-							gap: 10
-						},
-						children: [
-							/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
-								style: S.blockGrid,
-								children: [/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-									style: S.field,
-									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-										style: S.fieldLabel,
-										children: copy.providerName
-									}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.effort
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.default_effort,
+								onChange: (v) => field("default_effort", v),
+								options: [
+									{ value: "off" },
+									{ value: "high" },
+									{ value: "max" }
+								]
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.tierPolicy
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.tier_policy,
+								onChange: (v) => field("tier_policy", v),
+								options: [
+									"auto",
+									"flash-only",
+									"pro-only"
+								].map((p) => ({
+									value: p,
+									label: copy.tierPolicyDesc[p]
+								}))
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: {
+								...S.field,
+								flexDirection: "row",
+								alignItems: "center",
+								gap: 6,
+								paddingBottom: 5
+							},
+							title: copy.escalateHint,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+								type: "checkbox",
+								checked: !!config.escalate_on_failure,
+								onChange: (e) => field("escalate_on_failure", e.target.checked)
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: { fontSize: 12 },
+								children: copy.escalate
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.presetFlash
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.preset_flash ?? "default",
+								onChange: (v) => field("preset_flash", v),
+								options: presetOptions
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.presetPro
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.preset_pro ?? "default",
+								onChange: (v) => field("preset_pro", v),
+								options: presetOptions
+							})]
+						})
+					] })),
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						style: S.group,
+						children: copy.groupRuntime
+					}),
+					block(copy.cardRuntime, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.mode
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.mode,
+								onChange: (v) => field("mode", v),
+								options: [
+									"auto",
+									"hub",
+									"standalone"
+								].map((m) => ({
+									value: m,
+									label: copy.modeDesc[m]
+								}))
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.timeout
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+								style: {
+									...S.input,
+									width: "100%",
+									boxSizing: "border-box"
+								},
+								type: "number",
+								min: 60,
+								max: 7200,
+								value: config.default_timeout_seconds,
+								onChange: (e) => fieldLocal("default_timeout_seconds", Number(e.target.value)),
+								onBlur: () => applyPatch({ default_timeout_seconds: config.default_timeout_seconds })
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.hubUrl
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+								style: {
+									...S.input,
+									width: "100%",
+									boxSizing: "border-box"
+								},
+								value: config.hub_url,
+								onChange: (e) => fieldLocal("hub_url", e.target.value),
+								onBlur: () => applyPatch({ hub_url: config.hub_url }),
+								onKeyDown: (e) => {
+									if (e.key === "Enter") e.currentTarget.blur();
+								}
+							})]
+						})
+					] })),
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						style: S.group,
+						children: copy.groupMultimodal
+					}),
+					block(copy.cardMM, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.visionProvider
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.vision_provider,
+								onChange: (p) => {
+									const custom = customProviders.find((c) => c.id === p);
+									const m = custom ? custom.models?.[0] ?? "default" : (VISION_MODELS[p] ?? ["default"])[0];
+									setModelAdd(null);
+									setConfig((c) => ({
+										...c,
+										vision_provider: p,
+										vision_model: m
+									}));
+									applyPatch({
+										vision_provider: p,
+										vision_model: m
+									});
+									if ((p === "grok" || p === "agy") && !dynModels[p]) get(`/vision-models?provider=${p}`).then((r) => {
+										if (r.ok) setDynModels((d) => ({
+											...d,
+											[p]: r.models
+										}));
+									}).catch(() => {});
+								},
+								options: visionProviderOptions
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.visionModel
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+								style: {
+									display: "flex",
+									gap: 6,
+									alignItems: "center"
+								},
+								children: [
+									modelAdd === null ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+										value: config.vision_model,
+										onChange: (v) => field("vision_model", v),
+										options: visionModelOptions
+									}) : /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
 										autoFocus: true,
 										style: {
 											...S.input,
 											width: "100%",
-											boxSizing: "border-box"
+											boxSizing: "border-box",
+											...S.mono
 										},
-										value: provForm.name,
-										onChange: (e) => setProvForm({
-											...provForm,
-											name: e.target.value
-										})
-									})]
-								}), /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-									style: S.field,
-									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-										style: S.fieldLabel,
-										children: copy.providerType
-									}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
-										value: provForm.type,
-										onChange: (v) => setProvForm({
-											...provForm,
-											type: v
-										}),
-										options: [{
-											value: "api",
-											label: copy.typeApi
-										}, {
-											value: "cli",
-											label: copy.typeCli
-										}]
-									})]
-								})]
+										value: modelAdd,
+										placeholder: copy.modelPlaceholder,
+										onChange: (e) => setModelAdd(e.target.value),
+										onBlur: commitModelAdd,
+										onKeyDown: (e) => {
+											if (e.key === "Enter") e.currentTarget.blur();
+											if (e.key === "Escape") setModelAdd(null);
+										}
+									}),
+									modelAdd === null && (config.vision_provider === "grok" || config.vision_provider === "agy") && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+										type: "button",
+										title: copy.refreshModels,
+										disabled: busy,
+										style: {
+											...S.btn,
+											padding: "3px 8px",
+											flexShrink: 0
+										},
+										onClick: () => {
+											const p = config.vision_provider;
+											setBusy(true);
+											get(`/vision-models?provider=${p}&refresh=1`).then((r) => {
+												if (r.ok) setDynModels((d) => ({
+													...d,
+													[p]: r.models
+												}));
+											}).catch(() => {}).finally(() => setBusy(false));
+										},
+										children: "↻"
+									}),
+									modelAdd === null && config.vision_provider !== "off" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+										type: "button",
+										title: copy.addModelTip,
+										style: {
+											...S.btn,
+											padding: "3px 8px",
+											flexShrink: 0
+										},
+										onClick: () => setModelAdd(""),
+										children: "＋"
+									}),
+									modelAdd === null && (extraModels[config.vision_provider] ?? []).includes(config.vision_model) && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+										type: "button",
+										title: copy.removeModelTip,
+										style: {
+											...S.btn,
+											padding: "3px 8px",
+											flexShrink: 0
+										},
+										onClick: removeCurrentModel,
+										children: "−"
+									})
+								]
+							})]
+						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+							style: S.field,
+							children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+								style: S.fieldLabel,
+								children: copy.imagegenProvider
+							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+								value: config.imagegen_provider,
+								onChange: (v) => field("imagegen_provider", v),
+								options: imagegenProviderOptions
+							})]
+						})
+					] })),
+					block(copy.cardCustomProv, /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
+						customProviders.length === 0 && provForm === null && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+							style: {
+								fontSize: 12,
+								opacity: .5
+							},
+							children: copy.noCustomProviders
+						}),
+						customProviders.map((p) => /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+							style: {
+								display: "flex",
+								alignItems: "center",
+								gap: 8,
+								fontSize: 12.5
+							},
+							children: [
+								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+									style: { fontWeight: 500 },
+									children: p.name || p.id
+								}),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+									style: {
+										...S.chip(false),
+										opacity: .7
+									},
+									children: provType(p) === "api" ? "API" : "CLI"
+								}),
+								canSee(p) && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+									style: S.chip(true),
+									children: copy.capVision
+								}),
+								canDraw(p) && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+									style: S.chip(true),
+									children: copy.capImagegen
+								}),
+								provType(p) === "api" && !!p.api_key && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
+									style: {
+										fontSize: 11.5,
+										opacity: .5
+									},
+									children: ["key ", copy.keySet]
+								}),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { style: { flex: 1 } }),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+									style: {
+										...S.btn,
+										padding: "2px 8px"
+									},
+									title: copy.testTip,
+									disabled: !!testResult?.busy,
+									onClick: () => runProviderTest(`row:${p.id}`, p),
+									children: testResult?.key === `row:${p.id}` && testResult.busy ? copy.testing : copy.testProvider
+								}),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+									style: {
+										...S.btn,
+										padding: "2px 8px"
+									},
+									onClick: () => setProvForm({
+										originalId: p.id,
+										name: p.name ?? p.id,
+										type: provType(p),
+										models: (p.models ?? []).join(", "),
+										base_url: p.base_url ?? "",
+										api_key: p.api_key ?? "",
+										imagegen_model: p.imagegen_model ?? "",
+										vision_command: p.vision_command ?? "",
+										imagegen_command: p.imagegen_command ?? ""
+									}),
+									children: copy.edit
+								}),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+									style: {
+										...S.btn,
+										padding: "2px 8px",
+										opacity: .75
+									},
+									onClick: () => {
+										if (confirm(copy.confirmDeleteProvider(p.name || p.id))) deleteProvider(p.id);
+									},
+									children: copy.del
+								})
+							]
+						}, p.id)),
+						customProviders.some((p) => testResult?.key === `row:${p.id}`) && testReport(testResult.key),
+						provForm === null ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+							style: S.btn,
+							onClick: () => setProvForm({
+								name: "",
+								type: "api",
+								models: "",
+								base_url: "",
+								api_key: "",
+								imagegen_model: "",
+								vision_command: "",
+								imagegen_command: ""
 							}),
-							provForm.type === "api" ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
-								style: S.blockGrid,
-								children: [
+							children: copy.addProvider
+						}) }) : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+							style: {
+								borderTop: "1px solid rgba(128,128,128,0.16)",
+								paddingTop: 10,
+								display: "flex",
+								flexDirection: "column",
+								gap: 10
+							},
+							children: [
+								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+									style: S.blockGrid,
+									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+										style: S.field,
+										children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+											style: S.fieldLabel,
+											children: copy.providerName
+										}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+											autoFocus: true,
+											style: {
+												...S.input,
+												width: "100%",
+												boxSizing: "border-box"
+											},
+											value: provForm.name,
+											onChange: (e) => setProvForm({
+												...provForm,
+												name: e.target.value
+											})
+										})]
+									}), /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+										style: S.field,
+										children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+											style: S.fieldLabel,
+											children: copy.providerType
+										}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CustomSelect, {
+											value: provForm.type,
+											onChange: (v) => setProvForm({
+												...provForm,
+												type: v
+											}),
+											options: [{
+												value: "api",
+												label: copy.typeApi
+											}, {
+												value: "cli",
+												label: copy.typeCli
+											}]
+										})]
+									})]
+								}),
+								provForm.type === "api" ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+									style: S.blockGrid,
+									children: [
+										/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+											style: S.field,
+											children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+												style: S.fieldLabel,
+												children: copy.baseUrl
+											}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+												style: {
+													...S.input,
+													width: "100%",
+													boxSizing: "border-box",
+													...S.mono
+												},
+												value: provForm.base_url,
+												placeholder: "https://api.example.com/v1",
+												onChange: (e) => setProvForm({
+													...provForm,
+													base_url: e.target.value
+												})
+											})]
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+											style: S.field,
+											children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+												style: S.fieldLabel,
+												children: copy.apiKey
+											}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+												type: "password",
+												autoComplete: "off",
+												style: {
+													...S.input,
+													width: "100%",
+													boxSizing: "border-box",
+													...S.mono
+												},
+												value: provForm.api_key,
+												placeholder: copy.keyPlaceholder,
+												onChange: (e) => setProvForm({
+													...provForm,
+													api_key: e.target.value
+												})
+											})]
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+											style: S.field,
+											children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+												style: S.fieldLabel,
+												children: copy.modelsField
+											}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+												style: {
+													...S.input,
+													width: "100%",
+													boxSizing: "border-box",
+													...S.mono
+												},
+												value: provForm.models,
+												placeholder: "gpt-4o-mini, qwen-vl-max",
+												onChange: (e) => setProvForm({
+													...provForm,
+													models: e.target.value
+												})
+											})]
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+											style: S.field,
+											children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+												style: S.fieldLabel,
+												children: copy.imagegenModel
+											}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+												style: {
+													...S.input,
+													width: "100%",
+													boxSizing: "border-box",
+													...S.mono
+												},
+												value: provForm.imagegen_model,
+												placeholder: "dall-e-3",
+												onChange: (e) => setProvForm({
+													...provForm,
+													imagegen_model: e.target.value
+												})
+											})]
+										})
+									]
+								}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+									style: {
+										fontSize: 11.5,
+										opacity: .55
+									},
+									children: copy.apiFormHint
+								})] }) : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
 									/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
 										style: S.field,
 										children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 											style: S.fieldLabel,
-											children: copy.baseUrl
+											children: copy.visionCmd
 										}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
 											style: {
 												...S.input,
@@ -2192,11 +2290,11 @@ function WorkersPanel({ ctx }) {
 												boxSizing: "border-box",
 												...S.mono
 											},
-											value: provForm.base_url,
-											placeholder: "https://api.example.com/v1",
+											value: provForm.vision_command,
+											placeholder: "mycli see {image} --ask {question} --model {model}",
 											onChange: (e) => setProvForm({
 												...provForm,
-												base_url: e.target.value
+												vision_command: e.target.value
 											})
 										})]
 									}),
@@ -2204,21 +2302,19 @@ function WorkersPanel({ ctx }) {
 										style: S.field,
 										children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 											style: S.fieldLabel,
-											children: copy.apiKey
+											children: copy.imagegenCmd
 										}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-											type: "password",
-											autoComplete: "off",
 											style: {
 												...S.input,
 												width: "100%",
 												boxSizing: "border-box",
 												...S.mono
 											},
-											value: provForm.api_key,
-											placeholder: copy.keyPlaceholder,
+											value: provForm.imagegen_command,
+											placeholder: "mycli gen {prompt} -o {output}",
 											onChange: (e) => setProvForm({
 												...provForm,
-												api_key: e.target.value
+												imagegen_command: e.target.value
 											})
 										})]
 									}),
@@ -2235,160 +2331,73 @@ function WorkersPanel({ ctx }) {
 												...S.mono
 											},
 											value: provForm.models,
-											placeholder: "gpt-4o-mini, qwen-vl-max",
+											placeholder: "model-a, model-b",
 											onChange: (e) => setProvForm({
 												...provForm,
 												models: e.target.value
 											})
 										})]
 									}),
-									/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-										style: S.field,
-										children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-											style: S.fieldLabel,
-											children: copy.imagegenModel
-										}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-											style: {
-												...S.input,
-												width: "100%",
-												boxSizing: "border-box",
-												...S.mono
-											},
-											value: provForm.imagegen_model,
-											placeholder: "dall-e-3",
-											onChange: (e) => setProvForm({
-												...provForm,
-												imagegen_model: e.target.value
-											})
-										})]
+									/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+										style: {
+											fontSize: 11.5,
+											opacity: .55
+										},
+										children: copy.cliFormHint
 									})
-								]
-							}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
-								style: {
-									fontSize: 11.5,
-									opacity: .55
-								},
-								children: copy.apiFormHint
-							})] }) : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [
-								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-									style: S.field,
-									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-										style: S.fieldLabel,
-										children: copy.visionCmd
-									}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-										style: {
-											...S.input,
-											width: "100%",
-											boxSizing: "border-box",
-											...S.mono
-										},
-										value: provForm.vision_command,
-										placeholder: "mycli see {image} --ask {question} --model {model}",
-										onChange: (e) => setProvForm({
-											...provForm,
-											vision_command: e.target.value
-										})
-									})]
-								}),
-								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-									style: S.field,
-									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-										style: S.fieldLabel,
-										children: copy.imagegenCmd
-									}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-										style: {
-											...S.input,
-											width: "100%",
-											boxSizing: "border-box",
-											...S.mono
-										},
-										value: provForm.imagegen_command,
-										placeholder: "mycli gen {prompt} -o {output}",
-										onChange: (e) => setProvForm({
-											...provForm,
-											imagegen_command: e.target.value
-										})
-									})]
-								}),
-								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-									style: S.field,
-									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-										style: S.fieldLabel,
-										children: copy.modelsField
-									}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
-										style: {
-											...S.input,
-											width: "100%",
-											boxSizing: "border-box",
-											...S.mono
-										},
-										value: provForm.models,
-										placeholder: "model-a, model-b",
-										onChange: (e) => setProvForm({
-											...provForm,
-											models: e.target.value
-										})
-									})]
-								}),
-								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+								] }),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
 									style: {
-										fontSize: 11.5,
-										opacity: .55
+										display: "flex",
+										gap: 8,
+										alignItems: "center"
 									},
-									children: copy.cliFormHint
-								})
-							] }),
-							/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
-								style: {
-									display: "flex",
-									gap: 8,
-									alignItems: "center"
-								},
-								children: [
-									/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-										style: S.btn,
-										onClick: saveProviderForm,
-										children: copy.saveProvider
-									}),
-									/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-										style: S.btn,
-										title: copy.testTip,
-										disabled: !!testResult?.busy,
-										onClick: () => runProviderTest("form", {
-											id: provForm.originalId ?? "draft",
-											name: provForm.name || "draft",
-											type: provForm.type,
-											models: provForm.models.split(/[,，\n]+/).map((x) => x.trim()).filter(Boolean),
-											base_url: provForm.base_url.trim(),
-											api_key: provForm.api_key,
-											imagegen_model: provForm.imagegen_model.trim(),
-											vision_command: provForm.vision_command.trim(),
-											imagegen_command: provForm.imagegen_command.trim()
+									children: [
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+											style: S.btn,
+											onClick: saveProviderForm,
+											children: copy.saveProvider
 										}),
-										children: testResult?.key === "form" && testResult.busy ? copy.testing : copy.testProvider
-									}),
-									/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
-										style: {
-											...S.btn,
-											opacity: .75
-										},
-										onClick: () => setProvForm(null),
-										children: copy.cancel
-									})
-								]
-							}),
-							testReport("form")
-						]
-					})
-				] }), false)
-			] }), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
-				style: {
-					fontSize: 11.5,
-					opacity: .55,
-					marginTop: 2
-				},
-				children: copy.globalHint
-			})] }),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+											style: S.btn,
+											title: copy.testTip,
+											disabled: !!testResult?.busy,
+											onClick: () => runProviderTest("form", {
+												id: provForm.originalId ?? "draft",
+												name: provForm.name || "draft",
+												type: provForm.type,
+												models: provForm.models.split(/[,，\n]+/).map((x) => x.trim()).filter(Boolean),
+												base_url: provForm.base_url.trim(),
+												api_key: provForm.api_key,
+												imagegen_model: provForm.imagegen_model.trim(),
+												vision_command: provForm.vision_command.trim(),
+												imagegen_command: provForm.imagegen_command.trim()
+											}),
+											children: testResult?.key === "form" && testResult.busy ? copy.testing : copy.testProvider
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+											style: {
+												...S.btn,
+												opacity: .75
+											},
+											onClick: () => setProvForm(null),
+											children: copy.cancel
+										})
+									]
+								}),
+								testReport("form")
+							]
+						})
+					] }), false)
+				] }), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+					style: {
+						fontSize: 11.5,
+						opacity: .55,
+						marginTop: 2
+					},
+					children: copy.globalHint
+				})] })
+			] }),
 			notice !== "" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
 				style: {
 					fontSize: 12,

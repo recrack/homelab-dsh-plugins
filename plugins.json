@@ -135,7 +135,7 @@
       "package": "dsh-super-kanban",
       "path": "packages/dsh-super-kanban",
       "upstream": "https://github.com/topmindspace/dsh-super-kanban",
-      "revision": "f8d462a08bb1079936d88414fc1e86eca4b0cfa1",
+      "revision": "e1c508e5938f63013a0dd7479aae31397277f507",
       "activation": "bundle",
       "localHardening": "Defaults automatic session scanning to disabled and uses DSH Web route owner admission."
     },
